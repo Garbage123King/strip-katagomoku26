@@ -302,9 +302,7 @@ void policy_gpool(const float* input, int C, float* output) {
             for (int x = 0; x < BS; x++) {
                 float v = input[c * BS * BS + y * BS + x];
                 s += v;
-                float mask = (y < BS && x < BS) ? 1.0f : 0.0f;
-                float temp = v + (mask - 1.0f);
-                if (temp > mx) mx = temp;
+                if (v > mx) mx = v;
             }
         }
         float mean = s / div;
@@ -377,14 +375,14 @@ typedef struct {
     float policy_conv1p_weight[96 * POLICY_C];
     float policy_conv1g_weight[96 * POLICY_C];
     float policy_biasg[POLICY_C];
-    float policy_linear_pass_weight[3 * POLICY_C * POLICY_OUT];   /* 96 x 4 */
-    float policy_linear_g_weight[3 * POLICY_C * POLICY_C];        /* 96 x 32 */
+    float policy_linear_pass_weight[96 * POLICY_OUT];
+    float policy_linear_g_weight[96 * POLICY_C];
     float policy_bias2[POLICY_C];
     float policy_conv2p_weight[POLICY_C * POLICY_OUT];
 
     float value_conv1_weight[96 * VALUE_C];
     float value_bias1[VALUE_C];
-    float value_linear2_weight[3 * VALUE_C * VALUE_HIDDEN];       /* 96 x 64 */
+    float value_linear2_weight[96 * VALUE_HIDDEN];
     float value_linear2_bias[VALUE_HIDDEN];
     float value_linear_valuehead_weight[VALUE_HIDDEN * 3];
     float value_linear_valuehead_bias[3];
@@ -427,14 +425,14 @@ void load_weights(ModelWeights* W, const char* dir) {
     LD(policy_conv1p_weight, 96 * POLICY_C);
     LD(policy_conv1g_weight, 96 * POLICY_C);
     LD(policy_biasg, POLICY_C);
-    LD(policy_linear_pass_weight, 3 * POLICY_C * POLICY_OUT);
-    LD(policy_linear_g_weight, 3 * POLICY_C * POLICY_C);
+    LD(policy_linear_pass_weight, 96 * POLICY_OUT);
+    LD(policy_linear_g_weight, 96 * POLICY_C);
     LD(policy_bias2, POLICY_C);
     LD(policy_conv2p_weight, POLICY_C * POLICY_OUT);
 
     LD(value_conv1_weight, 96 * VALUE_C);
     LD(value_bias1, VALUE_C);
-    LD(value_linear2_weight, 3 * VALUE_C * VALUE_HIDDEN);
+    LD(value_linear2_weight, 96 * VALUE_HIDDEN);
     LD(value_linear2_bias, VALUE_HIDDEN);
     LD(value_linear_valuehead_weight, VALUE_HIDDEN * 3);
     LD(value_linear_valuehead_bias, 3);

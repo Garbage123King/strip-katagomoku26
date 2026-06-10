@@ -1,7 +1,7 @@
 """
 Pure PyTorch implementation of KataGo freestyle20x model extracted from ONNX.
 
-Model: b6c96 (6 blocks, 96 channels, 3 heads)
+Model: b11c96 (11 blocks, 96 channels, 3 heads)
 Board: 20x20 freestyle (no edge constraints)
 Architecture: Transformer with Rotary Position Encoding (RoPE)
 
