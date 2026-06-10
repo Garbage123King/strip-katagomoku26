@@ -7,8 +7,8 @@ import onnxruntime
 import os
 from model_20x import KataGoModel20x
 
-OUTPUT_DIR = r'c:\hack_ta\weights_20x'
-TEST_DIR = r'c:\hack_ta\test_data_20x'
+OUTPUT_DIR = r'.\weights_20x'
+TEST_DIR = r'.\test_data_20x'
 
 
 def save_tensor(tensor, filepath):
@@ -94,6 +94,6 @@ def export_test_data(onnx_path, model):
 
 
 if __name__ == '__main__':
-    onnx_path = r'c:\hack_ta\freestyle20x.onnx'
+    onnx_path = r'.\freestyle20x.onnx'
     model = export_weights(onnx_path)
     export_test_data(onnx_path, model)

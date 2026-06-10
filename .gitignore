@@ -1,0 +1,10 @@
+# Python 自动生成的缓存目录
+__pycache__/
+*.pyc
+
+# 编译生成的 Windows 可执行文件
+freestyle20x.exe
+
+# 本地测试数据和模型权重目录（通常体积较大，不建议传到 Git）
+test_data_20x/
+weights_20x/

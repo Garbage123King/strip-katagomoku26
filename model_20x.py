@@ -456,7 +456,7 @@ def verify_model(onnx_path, pytorch_model, atol=1e-4, rtol=1e-3):
 
 
 if __name__ == '__main__':
-    onnx_path = r'c:\hack_ta\freestyle20x.onnx'
+    onnx_path = r'.\freestyle20x.onnx'
     print("Loading ONNX model and building PyTorch model...")
     model = KataGoModel20x.from_onnx(onnx_path)
     model.eval()
