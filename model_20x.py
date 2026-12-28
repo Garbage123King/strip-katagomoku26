@@ -5,16 +5,21 @@ Model: b11c96 (11 blocks, 96 channels, 3 heads)
 Board: 20x20 freestyle (no edge constraints)
 Architecture: Transformer with Rotary Position Encoding (RoPE)
 
-Inputs:
-  - input_spatial: [B, 22, 20, 20]
-  - input_global:  [B, 39]
+精简后的输入（只保留 KataGomo V101 特征在 FREESTYLE 规则下真正会用到的平面）：
+  - input_spatial: [B, 22, 20, 20]（接口保持 22 通道；仅使用 SPATIAL_ACTIVE 中的通道）
+  - input_global:  [B, 39]        （接口保持 39 维；仅使用 GLOBAL_ACTIVE 中的特征）
 
-Outputs:
-  - out_policy:        [B, 4, 401]
-  - out_value:         [B, 3]
-  - out_miscvalue:     [B, 10]
-  - out_moremiscvalue: [B, 8]
-  - out_ownership:     [B, 1, 20, 20]
+已删除/忽略的输入（在原程序里恒为 0，且权重约 1e-36）：
+  - 空间通道 3,4   : renju 禁手特征（FREESTYLE 下为 0）
+  - 空间通道 7..21 : V101 特征生成代码从未写入（恒为 0）
+  - 全局特征 0,2,13,14,15..38 : 原程序 cfg 下恒为 0（规则/禁手/VCN/firstPassWin/maxMoves/PDA 等）
+
+输出（只保留原引擎实际读取的通道）：
+  - out_policy:        [B, 1, 401]  （仅 policy 输出通道 0；通道 1..3 为训练辅助，原引擎不读取）
+  - out_value:         [B, 3]       （whiteWin / whiteLoss / whiteNoResult 都使用）
+  - out_miscvalue:     [B, 1]       （仅原 index 3 = varTimeLeft）
+  - out_moremiscvalue: [B, 1]       （仅原 index 0 = shorttermWinlossError）
+  - ownership 输出整层已删除（KataGomo 的 NNOutput 不读取 ownership）
 """
 
 import torch
@@ -25,6 +30,15 @@ import onnx
 import onnx.numpy_helper
 import onnxruntime
 import math
+
+# 保留的输入平面/全局特征索引
+SPATIAL_ACTIVE = [0, 1, 2, 5, 6]          # onBoard, own, opp, VCF/唯一胜点, 上一步位置
+GLOBAL_ACTIVE = [1, 7, 8, 9, 10, 11, 12]  # hasHistory, 双方 VCF 标志
+
+# 保留的输出索引
+POLICY_CHANNEL = 0
+MISCVALUE_INDEX = 3       # varTimeLeft
+MOREMISCVALUE_INDEX = 0   # shorttermWinlossError
 
 
 class RMSNorm(nn.Module):
@@ -183,6 +197,8 @@ class KataGoModel20x(nn.Module):
         self.ffn_dim = 256
         self.num_blocks = 11
         self.board_size = 20
+        self.spatial_active = SPATIAL_ACTIVE
+        self.global_active = GLOBAL_ACTIVE
 
     @classmethod
     def from_onnx(cls, onnx_path):
@@ -204,21 +220,26 @@ class KataGoModel20x(nn.Module):
                         except:
                             pass
 
-        # Conv spatial
-        model.conv_spatial = nn.Conv2d(22, 96, kernel_size=3, stride=1, padding=1, bias=False)
-        model.conv_spatial.weight = nn.Parameter(torch.from_numpy(weights['model.conv_spatial.weight']))
+        # Conv spatial: 22 -> 5 active channels
+        # 删除的通道: 3,4 (禁手), 7..21 (V101 从未写入，恒 0)
+        conv_spatial_w = weights['model.conv_spatial.weight'][:, SPATIAL_ACTIVE, :, :]
+        model.conv_spatial = nn.Conv2d(len(SPATIAL_ACTIVE), 96, kernel_size=3, stride=1, padding=1, bias=False)
+        model.conv_spatial.weight = nn.Parameter(torch.from_numpy(conv_spatial_w.copy()))
 
-        # Global linear
-        model.linear_global = nn.Linear(39, 96, bias=False)
-        model.linear_global.weight = nn.Parameter(torch.from_numpy(weights['onnx::MatMul_2983'].T))
+        # Global linear: 39 -> 7 active features
+        # 删除的特征: 0,2,3,4,5,6,13,14,15..38 (FREESTYLE 配置下恒 0)
+        linear_global_w = weights['onnx::MatMul_2983'].T[:, GLOBAL_ACTIVE]
+        model.linear_global = nn.Linear(len(GLOBAL_ACTIVE), 96, bias=False)
+        model.linear_global.weight = nn.Parameter(torch.from_numpy(linear_global_w.copy()))
+
+        # RoPE 表在所有 block 中共享
+        cos_table = cls._get_table(onnx_model, 0, is_cos=True)
+        sin_table = cls._get_table(onnx_model, 0, is_cos=False)
 
         # Transformer blocks
         model.blocks = nn.ModuleList()
         for i in range(model.num_blocks):
             block_weights = cls._extract_block_weights(onnx_model, weights, i)
-            cos_table = cls._get_table(onnx_model, i, is_cos=True)
-            sin_table = cls._get_table(onnx_model, i, is_cos=False)
-
             block = TransformerBlock(
                 dim=model.dim, num_heads=model.num_heads, ffn_dim=model.ffn_dim,
                 q_weight=block_weights['q'], k_weight=block_weights['k'],
@@ -245,14 +266,17 @@ class KataGoModel20x(nn.Module):
         model.policy_conv1g.weight = nn.Parameter(torch.from_numpy(weights['model.policy_head.conv1g.weight']))
         model.policy_biasg = nn.Parameter(torch.from_numpy(weights['model.policy_head.biasg.beta']))
         model.policy_actg = Swish()
-        model.policy_linear_pass = nn.Linear(96, 4, bias=False)
-        model.policy_linear_pass.weight = nn.Parameter(torch.from_numpy(weights['onnx::MatMul_3232'].T))
+        # 仅保留 policy 输出通道 0（通道 1..3 为训练辅助，原引擎不读取）
+        model.policy_linear_pass = nn.Linear(96, 1, bias=False)
+        model.policy_linear_pass.weight = nn.Parameter(
+            torch.from_numpy(weights['onnx::MatMul_3232'].T[POLICY_CHANNEL:POLICY_CHANNEL + 1].copy()))
         model.policy_linear_g = nn.Linear(96, 32, bias=False)
         model.policy_linear_g.weight = nn.Parameter(torch.from_numpy(weights['onnx::MatMul_3233'].T))
         model.policy_bias2 = nn.Parameter(torch.from_numpy(weights['model.policy_head.bias2.beta']))
         model.policy_act2 = Swish()
-        model.policy_conv2p = nn.Conv2d(32, 4, kernel_size=1, bias=False)
-        model.policy_conv2p.weight = nn.Parameter(torch.from_numpy(weights['model.policy_head.conv2p.weight']))
+        model.policy_conv2p = nn.Conv2d(32, 1, kernel_size=1, bias=False)
+        model.policy_conv2p.weight = nn.Parameter(
+            torch.from_numpy(weights['model.policy_head.conv2p.weight'][POLICY_CHANNEL:POLICY_CHANNEL + 1].copy()))
 
         # Value head
         model.value_conv1 = nn.Conv2d(96, 32, kernel_size=1, bias=False)
@@ -266,14 +290,20 @@ class KataGoModel20x(nn.Module):
         model.value_linear_valuehead = nn.Linear(64, 3)
         model.value_linear_valuehead.weight = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_valuehead.weight']))
         model.value_linear_valuehead.bias = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_valuehead.bias']))
-        model.value_linear_miscvaluehead = nn.Linear(64, 10)
-        model.value_linear_miscvaluehead.weight = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_miscvaluehead.weight']))
-        model.value_linear_miscvaluehead.bias = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_miscvaluehead.bias']))
-        model.value_linear_moremiscvaluehead = nn.Linear(64, 8)
-        model.value_linear_moremiscvaluehead.weight = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_moremiscvaluehead.weight']))
-        model.value_linear_moremiscvaluehead.bias = nn.Parameter(torch.from_numpy(weights['model.value_head.linear_moremiscvaluehead.bias']))
-        model.value_conv_ownership = nn.Conv2d(32, 1, kernel_size=1, bias=False)
-        model.value_conv_ownership.weight = nn.Parameter(torch.from_numpy(weights['model.value_head.conv_ownership.weight']))
+        # 仅保留原 index 3 (varTimeLeft)
+        model.value_linear_miscvaluehead = nn.Linear(64, 1)
+        model.value_linear_miscvaluehead.weight = nn.Parameter(
+            torch.from_numpy(weights['model.value_head.linear_miscvaluehead.weight'][MISCVALUE_INDEX:MISCVALUE_INDEX + 1].copy()))
+        model.value_linear_miscvaluehead.bias = nn.Parameter(
+            torch.from_numpy(weights['model.value_head.linear_miscvaluehead.bias'][MISCVALUE_INDEX:MISCVALUE_INDEX + 1].copy()))
+        # 仅保留原 index 0 (shorttermWinlossError)
+        model.value_linear_moremiscvaluehead = nn.Linear(64, 1)
+        model.value_linear_moremiscvaluehead.weight = nn.Parameter(
+            torch.from_numpy(weights['model.value_head.linear_moremiscvaluehead.weight'][MOREMISCVALUE_INDEX:MOREMISCVALUE_INDEX + 1].copy()))
+        model.value_linear_moremiscvaluehead.bias = nn.Parameter(
+            torch.from_numpy(weights['model.value_head.linear_moremiscvaluehead.bias'][MOREMISCVALUE_INDEX:MOREMISCVALUE_INDEX + 1].copy()))
+        # ownership 输出层完全未使用，已删除
+        # model.value_conv_ownership = nn.Conv2d(32, 1, kernel_size=1, bias=False)
 
         return model
 
@@ -347,9 +377,13 @@ class KataGoModel20x(nn.Module):
         B = input_spatial.shape[0]
         BS = self.board_size  # 20
 
+        # 只取保留的输入平面/全局特征
+        sp = input_spatial[:, self.spatial_active, :, :]
+        gl = input_global[:, self.global_active]
+
         # Initial embedding
-        x = self.conv_spatial(input_spatial)
-        g_emb = self.linear_global(input_global)
+        x = self.conv_spatial(sp)
+        g_emb = self.linear_global(gl)
         g_emb = g_emb.unsqueeze(-1).unsqueeze(-1)
         x = x + g_emb
 
@@ -374,7 +408,7 @@ class KataGoModel20x(nn.Module):
         policy_combined = policy_combined + self.policy_bias2
         policy_combined = self.policy_act2(policy_combined)
         policy_spatial = self.policy_conv2p(policy_combined)
-        policy_spatial = policy_spatial.reshape(B, 4, BS * BS)
+        policy_spatial = policy_spatial.reshape(B, 1, BS * BS)
         policy_pass_logits = policy_pass_logits.unsqueeze(-1)
         out_policy = torch.cat([policy_spatial, policy_pass_logits], dim=2)
 
@@ -382,7 +416,7 @@ class KataGoModel20x(nn.Module):
         value_x = self.value_conv1(x)
         value_x = value_x + self.value_bias1
         value_act = self.value_act1(value_x)
-        out_ownership = self.value_conv_ownership(value_act)
+        # out_ownership = self.value_conv_ownership(value_act)  # 原引擎不读取 ownership
         value_gpool_feat = self._value_gpool(value_act)
         value_h = self.value_linear2(value_gpool_feat)
         value_h = self.value_act2(value_h)
@@ -390,7 +424,7 @@ class KataGoModel20x(nn.Module):
         out_miscvalue = self.value_linear_miscvaluehead(value_h)
         out_moremiscvalue = self.value_linear_moremiscvaluehead(value_h)
 
-        return out_policy, out_value, out_miscvalue, out_moremiscvalue, out_ownership
+        return out_policy, out_value, out_miscvalue, out_moremiscvalue
 
     def _policy_gpool(self, x):
         B, C, H, W = x.shape
@@ -417,7 +451,7 @@ class KataGoModel20x(nn.Module):
 
 def verify_model(onnx_path, pytorch_model, atol=1e-4, rtol=1e-3):
     print("=" * 60)
-    print("Verifying PyTorch model against ONNX model")
+    print("Verifying stripped PyTorch model against ONNX model")
     print("=" * 60)
 
     ort_session = onnxruntime.InferenceSession(onnx_path)
@@ -426,18 +460,30 @@ def verify_model(onnx_path, pytorch_model, atol=1e-4, rtol=1e-3):
     input_spatial = np.random.randn(batch_size, 22, 20, 20).astype(np.float32)
     input_global = np.random.randn(batch_size, 39).astype(np.float32)
 
+    # 被删除的输入平面/特征按真实情况置 0，用于和完整 ONNX 对齐
+    sp_mask = np.zeros(22, dtype=np.float32)
+    sp_mask[SPATIAL_ACTIVE] = 1.0
+    input_spatial *= sp_mask[None, :, None, None]
+    gl_mask = np.zeros(39, dtype=np.float32)
+    gl_mask[GLOBAL_ACTIVE] = 1.0
+    input_global *= gl_mask[None, :]
+
     ort_inputs = {'input_spatial': input_spatial, 'input_global': input_global}
     ort_outputs = ort_session.run(None, ort_inputs)
-
-    output_names = ['out_policy', 'out_value', 'out_miscvalue', 'out_moremiscvalue', 'out_ownership']
 
     pytorch_model.eval()
     with torch.no_grad():
         pt_outputs = pytorch_model(torch.from_numpy(input_spatial), torch.from_numpy(input_global))
 
+    refs = [
+        ('out_policy[ch0]', ort_outputs[0][:, POLICY_CHANNEL:POLICY_CHANNEL + 1, :], pt_outputs[0].numpy()),
+        ('out_value', ort_outputs[1], pt_outputs[1].numpy()),
+        ('out_miscvalue[varTimeLeft]', ort_outputs[2][:, MISCVALUE_INDEX:MISCVALUE_INDEX + 1], pt_outputs[2].numpy()),
+        ('out_moremiscvalue[shorttermError]', ort_outputs[3][:, MOREMISCVALUE_INDEX:MOREMISCVALUE_INDEX + 1], pt_outputs[3].numpy()),
+    ]
+
     all_pass = True
-    for i, (name, ort_out) in enumerate(zip(output_names, ort_outputs)):
-        pt_out = pt_outputs[i].numpy()
+    for name, ort_out, pt_out in refs:
         max_diff = np.max(np.abs(ort_out - pt_out))
         mean_diff = np.mean(np.abs(ort_out - pt_out))
         match = np.allclose(ort_out, pt_out, atol=atol, rtol=rtol)
@@ -449,6 +495,9 @@ def verify_model(onnx_path, pytorch_model, atol=1e-4, rtol=1e-3):
             print(f"  ONNX first5: {ort_out.flatten()[:5]}")
             print(f"  PT   first5: {pt_out.flatten()[:5]}")
 
+    print("\nSkipped outputs: out_policy channels 1..3, out_miscvalue other indices, "
+          "out_moremiscvalue other indices, out_ownership (unused by original engine)")
+
     print("\n" + "=" * 60)
     print("ALL PASS" if all_pass else "SOME FAIL")
     print("=" * 60)
@@ -457,7 +506,7 @@ def verify_model(onnx_path, pytorch_model, atol=1e-4, rtol=1e-3):
 
 if __name__ == '__main__':
     onnx_path = r'.\freestyle20x.onnx'
-    print("Loading ONNX model and building PyTorch model...")
+    print("Loading ONNX model and building stripped PyTorch model...")
     model = KataGoModel20x.from_onnx(onnx_path)
     model.eval()
     print(f"Model loaded: {sum(p.numel() for p in model.parameters())} parameters")

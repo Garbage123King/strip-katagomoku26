@@ -2,9 +2,14 @@
 __pycache__/
 *.pyc
 
-# 编译生成的 Windows 可执行文件
+# 编译生成的 Windows 可执行文件和中间文件
 freestyle20x.exe
+*.obj
+*.pdb
+*.ilk
 
 # 本地测试数据和模型权重目录（通常体积较大，不建议传到 Git）
 test_data_20x/
 weights_20x/
+weights_20x_packed.bin
+kata.log

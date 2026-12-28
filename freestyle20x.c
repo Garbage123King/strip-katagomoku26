@@ -1,9 +1,15 @@
 /*
- * KataGo freestyle20x - Pure C implementation
- * 11 blocks, 96 channels, 3 heads, head_dim=32, board 20x20
+ * KataGo freestyle20x - Pure C implementation (stripped)
+ * 11 blocks, 96 channels, head_dim=32, board 20x20
  *
- * Inputs:  spatial [22][20][20], global [39]
- * Outputs: policy [4][401], value [3], miscvalue [10], moremiscvalue [8], ownership [1][20][20]
+ * 精简说明（输入 22->5, 39->7；输出 policy 4->1, ownership 删除等）：
+ *   空间输入保留: 0 onBoard, 1 own, 2 opp, 5 VCF/唯一胜点, 6 上一步位置
+ *   空间输入删除: 3,4 (renju 禁手, FREESTYLE 下恒 0), 7..21 (V101 从未写入)
+ *   全局输入保留: 1 hasHistory, 7..12 VCF 标志
+ *   全局输入删除: 0,2,3..6,13,14,15..38 (FREESTYLE 原 cfg 下恒 0)
+ *   输出保留: policy ch0 [401], value [3],
+ *             misc 原 index3 [1], moremisc 原 index0 [1]
+ *   输出删除: policy ch1..3, 其余 misc/moremisc 索引, ownership 整层
  */
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -11,21 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-/* ========== Constants ========== */
-#define BS          20          /* board size */
-#define N_POS       (BS*BS)    /* 400 */
-#define PAD_SIZE    (BS+2)     /* 22 for padded input */
-#define IN_CHAN     22
-#define DIM         96
-#define NUM_HEADS   3
-#define HEAD_DIM    32         /* DIM / NUM_HEADS */
-#define FFN_DIM     256
-#define NUM_BLOCKS  11
-#define POLICY_C    32
-#define POLICY_OUT  4
-#define VALUE_C     32
-#define VALUE_HIDDEN 64
+#include "freestyle20x.h"
 
 /* ========== Utility ========== */
 
@@ -35,7 +27,13 @@ float* alloc_float(int count) {
     return p;
 }
 
-void load_bin_into(const char* path, float* dst, int count) {
+float sigmoid_f(float x) {
+    if (x > 20.0f) return 1.0f;
+    if (x < -20.0f) return 0.0f;
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static void load_bin_into(const char* path, float* dst, int count) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "Cannot open %s\n", path); exit(1); }
     int r = (int)fread(dst, sizeof(float), count, f);
@@ -43,16 +41,10 @@ void load_bin_into(const char* path, float* dst, int count) {
     fclose(f);
 }
 
-float sigmoid_f(float x) {
-    if (x > 20.0f) return 1.0f;
-    if (x < -20.0f) return 0.0f;
-    return 1.0f / (1.0f + expf(-x));
-}
-
 /* ========== Conv 3x3 with SAME_UPPER padding ========== */
 /* input[ic][BS][BS], kernel[oc][ic][3][3], output[oc][BS][BS] */
 
-void conv3x3(const float* input, int ic, float* output, int oc, const float* kernel) {
+static void conv3x3(const float* input, int ic, float* output, int oc, const float* kernel) {
     /* Pad input to [ic][BS+2][BS+2] */
     float* padded = alloc_float(ic * PAD_SIZE * PAD_SIZE);
     for (int c = 0; c < ic; c++) {
@@ -87,7 +79,7 @@ void conv3x3(const float* input, int ic, float* output, int oc, const float* ker
 
 /* ========== Conv 1x1 ========== */
 
-void conv1x1(const float* input, int ic, float* output, int oc, const float* kernel) {
+static void conv1x1(const float* input, int ic, float* output, int oc, const float* kernel) {
     /* input[ic][BS][BS], kernel[oc*ic], output[oc][BS][BS] */
     for (int O = 0; O < oc; O++) {
         for (int y = 0; y < BS; y++) {
@@ -104,7 +96,7 @@ void conv1x1(const float* input, int ic, float* output, int oc, const float* ker
 
 /* ========== Linear ========== */
 
-void linear(const float* input, int in_dim, float* output, int out_dim, const float* weight, const float* bias) {
+static void linear(const float* input, int in_dim, float* output, int out_dim, const float* weight, const float* bias) {
     for (int j = 0; j < out_dim; j++) {
         float s = bias ? bias[j] : 0.0f;
         for (int i = 0; i < in_dim; i++) {
@@ -116,7 +108,7 @@ void linear(const float* input, int in_dim, float* output, int out_dim, const fl
 
 /* ========== RMSNorm ========== */
 
-void rmsnorm(const float* input, float* output, int N, int C, const float* weight) {
+static void rmsnorm(const float* input, float* output, int N, int C, const float* weight) {
     for (int n = 0; n < N; n++) {
         float sum_sq = 0.0f;
         for (int c = 0; c < C; c++) {
@@ -132,7 +124,7 @@ void rmsnorm(const float* input, float* output, int N, int C, const float* weigh
 
 /* ========== BatchNorm bias ========== */
 
-void batchnorm_bias(const float* input, float* output, int C,
+static void batchnorm_bias(const float* input, float* output, int C,
                     const float* sub, const float* div, const float* mul, const float* beta) {
     for (int c = 0; c < C; c++) {
         for (int y = 0; y < BS; y++) {
@@ -146,13 +138,13 @@ void batchnorm_bias(const float* input, float* output, int C,
 
 /* ========== Swish in-place ========== */
 
-void swish_inplace(float* data, int count) {
+static void swish_inplace(float* data, int count) {
     for (int i = 0; i < count; i++) data[i] = data[i] * sigmoid_f(data[i]);
 }
 
 /* ========== Add broadcast per-channel ========== */
 
-void add_broadcast(const float* input, float* output, int C, const float* adder) {
+static void add_broadcast(const float* input, float* output, int C, const float* adder) {
     for (int c = 0; c < C; c++) {
         for (int y = 0; y < BS; y++) {
             for (int x = 0; x < BS; x++) {
@@ -164,7 +156,7 @@ void add_broadcast(const float* input, float* output, int C, const float* adder)
 
 /* ========== RoPE ========== */
 
-void apply_rope(float* qk, int N, const float* cos_table, const float* sin_table) {
+static void apply_rope(float* qk, int N, const float* cos_table, const float* sin_table) {
     /* qk: [N][NUM_HEADS][HEAD_DIM], tables: [N][HEAD_DIM] */
     for (int n = 0; n < N; n++) {
         for (int h = 0; h < NUM_HEADS; h++) {
@@ -182,7 +174,7 @@ void apply_rope(float* qk, int N, const float* cos_table, const float* sin_table
 
 /* ========== Softmax ========== */
 
-void softmax(float* x, int len) {
+static void softmax(float* x, int len) {
     float mx = x[0];
     for (int i = 1; i < len; i++) if (x[i] > mx) mx = x[i];
     float sum = 0.0f;
@@ -192,7 +184,7 @@ void softmax(float* x, int len) {
 
 /* ========== Transformer Block ========== */
 
-void transformer_block(float* x_spatial,
+static void transformer_block(float* x_spatial,
                        const float* q_w, const float* k_w, const float* v_w, const float* out_w,
                        const float* norm1_w, const float* norm2_w,
                        const float* ffn1_w, const float* gate_w, const float* ffn2_w,
@@ -292,7 +284,7 @@ void transformer_block(float* x_spatial,
 
 /* ========== GPool ========== */
 
-void policy_gpool(const float* input, int C, float* output) {
+static void policy_gpool(const float* input, int C, float* output) {
     /* [C][BS][BS] -> [3*C], policy uses mean, scaled_mean, max */
     float div = (float)(BS * BS);
     float sqrtN = sqrtf((float)(BS * BS));
@@ -312,7 +304,7 @@ void policy_gpool(const float* input, int C, float* output) {
     }
 }
 
-void value_gpool(const float* input, int C, float* output) {
+static void value_gpool(const float* input, int C, float* output) {
     /* [C][BS][BS] -> [3*C], value uses mean, scaled_mean, quad */
     float div = (float)(BS * BS);
     float sqrtN = sqrtf((float)(BS * BS));
@@ -329,77 +321,14 @@ void value_gpool(const float* input, int C, float* output) {
     }
 }
 
-/* ========== Compare ========== */
+/* ========== Weight loading ========== */
 
-float compare_tensors(const float* a, const float* b, int count, const char* name) {
-    float max_diff = 0.0f;
-    int max_idx = 0, err_count = 0;
-    for (int i = 0; i < count; i++) {
-        float diff = fabsf(a[i] - b[i]);
-        if (diff > max_diff) { max_diff = diff; max_idx = i; }
-        if (diff > 0.005f) {
-            if (err_count < 3) fprintf(stderr, "ERR %s[%d]: got %f exp %f diff %f\n", name, i, a[i], b[i], diff);
-            err_count++;
-        }
-    }
-    if (err_count) fprintf(stderr, "  %s: %d errors\n", name, err_count);
-    printf("  %s: max_diff=%.6e at idx %d\n", name, max_diff, max_idx);
-    return max_diff;
-}
-
-/* ========== Weight storage ========== */
-
-typedef struct {
-    float conv_spatial_weight[22 * 96 * 3 * 3];
-    float linear_global_weight[96 * 39];
-
-    struct {
-        float norm1_weight[DIM];
-        float q_weight[DIM * DIM];
-        float k_weight[DIM * DIM];
-        float v_weight[DIM * DIM];
-        float out_weight[DIM * DIM];
-        float cos_table[N_POS * HEAD_DIM];
-        float sin_table[N_POS * HEAD_DIM];
-        float norm2_weight[DIM];
-        float ffn1_weight[DIM * FFN_DIM];
-        float gate_weight[DIM * FFN_DIM];
-        float ffn2_weight[FFN_DIM * DIM];
-    } blocks[NUM_BLOCKS];
-
-    float trunk_sub[DIM];
-    float trunk_div[DIM];
-    float trunk_mul[DIM];
-    float trunk_beta[DIM];
-
-    float policy_conv1p_weight[96 * POLICY_C];
-    float policy_conv1g_weight[96 * POLICY_C];
-    float policy_biasg[POLICY_C];
-    float policy_linear_pass_weight[96 * POLICY_OUT];
-    float policy_linear_g_weight[96 * POLICY_C];
-    float policy_bias2[POLICY_C];
-    float policy_conv2p_weight[POLICY_C * POLICY_OUT];
-
-    float value_conv1_weight[96 * VALUE_C];
-    float value_bias1[VALUE_C];
-    float value_linear2_weight[96 * VALUE_HIDDEN];
-    float value_linear2_bias[VALUE_HIDDEN];
-    float value_linear_valuehead_weight[VALUE_HIDDEN * 3];
-    float value_linear_valuehead_bias[3];
-    float value_linear_miscvaluehead_weight[VALUE_HIDDEN * 10];
-    float value_linear_miscvaluehead_bias[10];
-    float value_linear_moremiscvaluehead_weight[VALUE_HIDDEN * 8];
-    float value_linear_moremiscvaluehead_bias[8];
-    float value_conv_ownership_weight[VALUE_C];
-} ModelWeights;
-
-
-void load_weights(ModelWeights* W, const char* dir) {
+void load_weights_dir(ModelWeights* W, const char* dir) {
     char path[512];
     #define LD(field, count) do { sprintf(path, "%s/" #field ".bin", dir); load_bin_into(path, W->field, count); } while(0)
 
-    LD(conv_spatial_weight, 22 * 96 * 3 * 3);
-    LD(linear_global_weight, 96 * 39);
+    LD(conv_spatial_weight, IN_CHAN * 96 * 3 * 3);
+    LD(linear_global_weight, 96 * IN_GLOBAL);
 
     for (int i = 0; i < NUM_BLOCKS; i++) {
         #define LDB(field, count) do { sprintf(path, "%s/block%d/" #field ".bin", dir, i); load_bin_into(path, W->blocks[i].field, count); } while(0)
@@ -408,14 +337,18 @@ void load_weights(ModelWeights* W, const char* dir) {
         LDB(k_weight, DIM * DIM);
         LDB(v_weight, DIM * DIM);
         LDB(out_weight, DIM * DIM);
-        LDB(cos_table, N_POS * HEAD_DIM);
-        LDB(sin_table, N_POS * HEAD_DIM);
         LDB(norm2_weight, DIM);
         LDB(ffn1_weight, DIM * FFN_DIM);
         LDB(gate_weight, DIM * FFN_DIM);
         LDB(ffn2_weight, FFN_DIM * DIM);
         #undef LDB
     }
+
+    /* 共享 RoPE 表 */
+    sprintf(path, "%s/rope_cos.bin", dir);
+    load_bin_into(path, W->rope_cos_table, N_POS * HEAD_DIM);
+    sprintf(path, "%s/rope_sin.bin", dir);
+    load_bin_into(path, W->rope_sin_table, N_POS * HEAD_DIM);
 
     LD(trunk_sub, DIM);
     LD(trunk_div, DIM);
@@ -436,14 +369,60 @@ void load_weights(ModelWeights* W, const char* dir) {
     LD(value_linear2_bias, VALUE_HIDDEN);
     LD(value_linear_valuehead_weight, VALUE_HIDDEN * 3);
     LD(value_linear_valuehead_bias, 3);
-    LD(value_linear_miscvaluehead_weight, VALUE_HIDDEN * 10);
-    LD(value_linear_miscvaluehead_bias, 10);
-    LD(value_linear_moremiscvaluehead_weight, VALUE_HIDDEN * 8);
-    LD(value_linear_moremiscvaluehead_bias, 8);
-    LD(value_conv_ownership_weight, VALUE_C);
+    LD(value_linear_miscvaluehead_weight, VALUE_HIDDEN * 1);
+    LD(value_linear_miscvaluehead_bias, 1);
+    LD(value_linear_moremiscvaluehead_weight, VALUE_HIDDEN * 1);
+    LD(value_linear_moremiscvaluehead_bias, 1);
 
     #undef LD
     printf("All weights loaded from %s\n", dir);
+}
+
+/* 从打包好的权重块顺序读取（与 export_weights_20x.py::export_packed_weights 一致） */
+void load_weights_from_mem(ModelWeights* W, const float* data, int count) {
+    if (count != MODEL_WEIGHT_FLOATS) {
+        fprintf(stderr, "Packed weight count mismatch: expected %d got %d\n", MODEL_WEIGHT_FLOATS, count);
+        exit(1);
+    }
+    const float* cur = data;
+    #define RD(field, n) do { memcpy((W->field), cur, sizeof(float) * (n)); cur += (n); } while(0)
+    RD(conv_spatial_weight, IN_CHAN * 96 * 3 * 3);
+    RD(linear_global_weight, 96 * IN_GLOBAL);
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        RD(blocks[i].norm1_weight, DIM);
+        RD(blocks[i].q_weight, DIM * DIM);
+        RD(blocks[i].k_weight, DIM * DIM);
+        RD(blocks[i].v_weight, DIM * DIM);
+        RD(blocks[i].out_weight, DIM * DIM);
+        RD(blocks[i].norm2_weight, DIM);
+        RD(blocks[i].ffn1_weight, DIM * FFN_DIM);
+        RD(blocks[i].gate_weight, DIM * FFN_DIM);
+        RD(blocks[i].ffn2_weight, FFN_DIM * DIM);
+    }
+    RD(rope_cos_table, N_POS * HEAD_DIM);
+    RD(rope_sin_table, N_POS * HEAD_DIM);
+    RD(trunk_sub, DIM);
+    RD(trunk_div, DIM);
+    RD(trunk_mul, DIM);
+    RD(trunk_beta, DIM);
+    RD(policy_conv1p_weight, 96 * POLICY_C);
+    RD(policy_conv1g_weight, 96 * POLICY_C);
+    RD(policy_biasg, POLICY_C);
+    RD(policy_linear_pass_weight, 96 * POLICY_OUT);
+    RD(policy_linear_g_weight, 96 * POLICY_C);
+    RD(policy_bias2, POLICY_C);
+    RD(policy_conv2p_weight, POLICY_C * POLICY_OUT);
+    RD(value_conv1_weight, 96 * VALUE_C);
+    RD(value_bias1, VALUE_C);
+    RD(value_linear2_weight, 96 * VALUE_HIDDEN);
+    RD(value_linear2_bias, VALUE_HIDDEN);
+    RD(value_linear_valuehead_weight, VALUE_HIDDEN * 3);
+    RD(value_linear_valuehead_bias, 3);
+    RD(value_linear_miscvaluehead_weight, VALUE_HIDDEN * 1);
+    RD(value_linear_miscvaluehead_bias, 1);
+    RD(value_linear_moremiscvaluehead_weight, VALUE_HIDDEN * 1);
+    RD(value_linear_moremiscvaluehead_bias, 1);
+    #undef RD
 }
 
 /* ========== Forward ========== */
@@ -454,27 +433,25 @@ void forward(const ModelWeights* W,
              float* out_policy,
              float* out_value,
              float* out_miscvalue,
-             float* out_moremiscvalue,
-             float* out_ownership)
+             float* out_moremiscvalue)
 {
     /* Initial embedding */
     float* x = alloc_float(DIM * BS * BS);
     conv3x3(input_spatial, IN_CHAN, x, DIM, W->conv_spatial_weight);
 
     float g_emb[DIM];
-    linear(input_global, 39, g_emb, DIM, W->linear_global_weight, NULL);
+    linear(input_global, IN_GLOBAL, g_emb, DIM, W->linear_global_weight, NULL);
     add_broadcast(x, x, DIM, g_emb);
 
     /* Transformer blocks */
     for (int i = 0; i < NUM_BLOCKS; i++) {
-        printf("  Block %d...\n", i);
         transformer_block(x,
             W->blocks[i].q_weight, W->blocks[i].k_weight,
             W->blocks[i].v_weight, W->blocks[i].out_weight,
             W->blocks[i].norm1_weight, W->blocks[i].norm2_weight,
             W->blocks[i].ffn1_weight, W->blocks[i].gate_weight,
             W->blocks[i].ffn2_weight,
-            W->blocks[i].cos_table, W->blocks[i].sin_table);
+            W->rope_cos_table, W->rope_sin_table);
     }
 
     /* Trunk final norm + activation */
@@ -496,7 +473,7 @@ void forward(const ModelWeights* W,
     float gpool_feat[3 * POLICY_C];  /* 96 */
     policy_gpool(pol_g, POLICY_C, gpool_feat);
 
-    /* linear_pass: [96] -> [4] */
+    /* linear_pass: [96] -> [1] (仅 channel 0) */
     float pass_logits[POLICY_OUT];
     linear(gpool_feat, 3 * POLICY_C, pass_logits, POLICY_OUT, W->policy_linear_pass_weight, NULL);
 
@@ -511,7 +488,7 @@ void forward(const ModelWeights* W,
     float* pol_spatial = alloc_float(POLICY_OUT * BS * BS);
     conv1x1(pol_p, POLICY_C, pol_spatial, POLICY_OUT, W->policy_conv2p_weight);
 
-    /* Concat spatial + pass: [4][400] + [4][1] -> [4][401] */
+    /* Concat spatial + pass: [1][400] + [1][1] -> [1][401] */
     for (int c = 0; c < POLICY_OUT; c++) {
         for (int y = 0; y < BS; y++)
             for (int xi = 0; xi < BS; xi++)
@@ -525,7 +502,7 @@ void forward(const ModelWeights* W,
     add_broadcast(val_x, val_x, VALUE_C, W->value_bias1);
     swish_inplace(val_x, VALUE_C * BS * BS);
 
-    conv1x1(val_x, VALUE_C, out_ownership, 1, W->value_conv_ownership_weight);
+    /* ownership 输出层已删除 */
 
     float vpool[3 * VALUE_C];  /* 96 */
     value_gpool(val_x, VALUE_C, vpool);
@@ -535,13 +512,31 @@ void forward(const ModelWeights* W,
     swish_inplace(vh, VALUE_HIDDEN);
 
     linear(vh, VALUE_HIDDEN, out_value, 3, W->value_linear_valuehead_weight, W->value_linear_valuehead_bias);
-    linear(vh, VALUE_HIDDEN, out_miscvalue, 10, W->value_linear_miscvaluehead_weight, W->value_linear_miscvaluehead_bias);
-    linear(vh, VALUE_HIDDEN, out_moremiscvalue, 8, W->value_linear_moremiscvaluehead_weight, W->value_linear_moremiscvaluehead_bias);
+    linear(vh, VALUE_HIDDEN, out_miscvalue, 1, W->value_linear_miscvaluehead_weight, W->value_linear_miscvaluehead_bias);
+    linear(vh, VALUE_HIDDEN, out_moremiscvalue, 1, W->value_linear_moremiscvaluehead_weight, W->value_linear_moremiscvaluehead_bias);
 
     free(trunk); free(pol_p); free(pol_g); free(pol_spatial); free(val_x);
 }
 
-/* ========== Main ========== */
+/* ========== Verification main (not used in pbrain build) ========== */
+
+#ifndef PBRAIN_ENGINE
+
+static float compare_tensors(const float* a, const float* b, int count, const char* name) {
+    float max_diff = 0.0f;
+    int max_idx = 0, err_count = 0;
+    for (int i = 0; i < count; i++) {
+        float diff = fabsf(a[i] - b[i]);
+        if (diff > max_diff) { max_diff = diff; max_idx = i; }
+        if (diff > 0.005f) {
+            if (err_count < 3) fprintf(stderr, "ERR %s[%d]: got %f exp %f diff %f\n", name, i, a[i], b[i], diff);
+            err_count++;
+        }
+    }
+    if (err_count) fprintf(stderr, "  %s: %d errors\n", name, err_count);
+    printf("  %s: max_diff=%.6e at idx %d\n", name, max_diff, max_idx);
+    return max_diff;
+}
 
 int main(int argc, char** argv) {
     const char* weights_dir = "weights_20x";
@@ -551,31 +546,40 @@ int main(int argc, char** argv) {
     if (argc >= 2) weights_dir = argv[1];
     if (argc >= 3) test_dir = argv[2];
 
-    printf("=== KataGo freestyle20x C Implementation ===\n\n");
+    printf("=== KataGo freestyle20x C Implementation (stripped) ===\n\n");
 
     printf("Loading weights...\n");
     ModelWeights* W = (ModelWeights*)malloc(sizeof(ModelWeights));
     if (!W) { fprintf(stderr, "malloc failed\n"); return 1; }
-    load_weights(W, weights_dir);
+    load_weights_dir(W, weights_dir);
 
     printf("Loading test data...\n");
+    /* 读取完整 22/39 输入，再按保留索引压缩 */
+    static const int ACTIVE_SPATIAL[IN_CHAN] = {0, 1, 2, 5, 6};
+    static const int ACTIVE_GLOBAL[IN_GLOBAL] = {1, 7, 8, 9, 10, 11, 12};
+
     sprintf(path, "%s/input_spatial.bin", test_dir);
-    float* input_spatial = alloc_float(22 * BS * BS);
-    load_bin_into(path, input_spatial, 22 * BS * BS);
+    float* full_spatial = alloc_float(22 * BS * BS);
+    load_bin_into(path, full_spatial, 22 * BS * BS);
+    float* input_spatial = alloc_float(IN_CHAN * BS * BS);
+    for (int c = 0; c < IN_CHAN; c++)
+        memcpy(input_spatial + c * N_POS, full_spatial + ACTIVE_SPATIAL[c] * N_POS, sizeof(float) * N_POS);
+    free(full_spatial);
 
     sprintf(path, "%s/input_global.bin", test_dir);
-    float* input_global = alloc_float(39);
-    load_bin_into(path, input_global, 39);
+    float* full_global = alloc_float(39);
+    load_bin_into(path, full_global, 39);
+    float input_global[IN_GLOBAL];
+    for (int i = 0; i < IN_GLOBAL; i++) input_global[i] = full_global[ACTIVE_GLOBAL[i]];
+    free(full_global);
 
     float out_policy[POLICY_OUT * 401];
     float out_value[3];
-    float out_miscvalue[10];
-    float out_moremiscvalue[8];
-    float out_ownership[BS * BS];
+    float out_miscvalue[1];
+    float out_moremiscvalue[1];
 
     printf("Running forward pass...\n");
-    forward(W, input_spatial, input_global,
-            out_policy, out_value, out_miscvalue, out_moremiscvalue, out_ownership);
+    forward(W, input_spatial, input_global, out_policy, out_value, out_miscvalue, out_moremiscvalue);
 
     printf("\nForward pass complete.\n");
 
@@ -583,9 +587,9 @@ int main(int argc, char** argv) {
     float* ref;
 
     sprintf(path, "%s/output_policy.bin", test_dir);
-    ref = alloc_float(POLICY_OUT * 401);
-    load_bin_into(path, ref, POLICY_OUT * 401);
-    compare_tensors(out_policy, ref, POLICY_OUT * 401, "policy");
+    ref = alloc_float(401);
+    load_bin_into(path, ref, 401);
+    compare_tensors(out_policy, ref, 401, "policy");
     free(ref);
 
     sprintf(path, "%s/output_value.bin", test_dir);
@@ -595,24 +599,20 @@ int main(int argc, char** argv) {
     free(ref);
 
     sprintf(path, "%s/output_miscvalue.bin", test_dir);
-    ref = alloc_float(10);
-    load_bin_into(path, ref, 10);
-    compare_tensors(out_miscvalue, ref, 10, "miscvalue");
+    ref = alloc_float(1);
+    load_bin_into(path, ref, 1);
+    compare_tensors(out_miscvalue, ref, 1, "miscvalue");
     free(ref);
 
     sprintf(path, "%s/output_moremiscvalue.bin", test_dir);
-    ref = alloc_float(8);
-    load_bin_into(path, ref, 8);
-    compare_tensors(out_moremiscvalue, ref, 8, "moremiscvalue");
+    ref = alloc_float(1);
+    load_bin_into(path, ref, 1);
+    compare_tensors(out_moremiscvalue, ref, 1, "moremiscvalue");
     free(ref);
 
-    sprintf(path, "%s/output_ownership.bin", test_dir);
-    ref = alloc_float(BS * BS);
-    load_bin_into(path, ref, BS * BS);
-    compare_tensors(out_ownership, ref, BS * BS, "ownership");
-    free(ref);
-
-    free(input_spatial); free(input_global); free(W);
+    free(input_spatial); free(W);
     printf("\nDone.\n");
     return 0;
 }
+
+#endif /* PBRAIN_ENGINE */
